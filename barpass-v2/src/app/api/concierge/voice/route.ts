@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 /**
  * Voice-to-text para Remy — recibe un audio del cliente (m4a / mp3 / wav /
@@ -31,6 +32,26 @@ export async function POST(request: Request) {
     return NextResponse.json(
       { error: "voice_not_configured", detail: "GROQ_API_KEY no está seteada en el servidor." },
       { status: 503 },
+    );
+  }
+
+  // Sin auth (la app lo llama como invitado, igual que /api/concierge), así
+  // que sin tope cualquiera gasta la key de Groq. Mismos patrones que el
+  // concierge: por minuto/día por IP + techo global diario. Fail-open.
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
+  const globalCap = Number(process.env.VOICE_DAILY_CALL_CAP ?? 4_000);
+  const [withinMinute, withinDay, withinGlobalDay] = await Promise.all([
+    checkRateLimit(`voice:${ip}`, { maxRequests: 12, windowSeconds: 60 }),
+    checkRateLimit(`voice-day:${ip}`, { maxRequests: 200, windowSeconds: 86_400 }),
+    checkRateLimit("voice-day:GLOBAL", { maxRequests: globalCap, windowSeconds: 86_400 }),
+  ]);
+  if (!withinGlobalDay) {
+    console.error("[voice] TECHO GLOBAL DIARIO ALCANZADO", { cap: globalCap });
+  }
+  if (!withinGlobalDay || !withinMinute || !withinDay) {
+    return NextResponse.json(
+      { error: "rate_limited", detail: "Demasiados audios. Probá en un minuto." },
+      { status: 429, headers: { "Retry-After": "60" } },
     );
   }
 
